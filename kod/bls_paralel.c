@@ -333,15 +333,95 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
 /* ------------------------------------------------------------------ tüm paket */
 typedef struct { const Yildiz *y; int m; const Ayar *a; Aday *c; } Is;
 
+/* ------------------------------------------------------------------ dış paralellik ve LPT (Z1, İ2, Z4) */
+typedef struct {
+    int idx;
+    double maliyet;
+} IsSira;
+
+static int is_sira_karsilastir(const void *a, const void *b)
+{
+    double ma = ((const IsSira *)a)->maliyet;
+    double mb = ((const IsSira *)b)->maliyet;
+    return (ma < mb) - (ma > mb); /* Azalan sıra: en maliyetli yıldız önce */
+}
+
+/* STRATEJI makrosu derleme bayrağı (-DSTRATEJI=...) ile seçilir:
+ * 0: Dış döngü, static
+ * 1: Dış döngü, dynamic,1
+ * 2: Dış döngü, guided
+ * 3: Dış döngü, LPT sıralaması + dynamic,1 (İ2)
+ * 4: Hibrit (Z4) — yıldız başına task, periyotlar arası taskloop (varsayılan)
+ */
+#ifndef STRATEJI
+#define STRATEJI 4
+#endif
+
 static void hepsini_isle(void *arg)
 {
     Is *is = arg;
-    /* TODO(OpenMP) [dış paralellik]: yıldız döngüsü. Yıldızların nokta sayısı 1.000 ile 55.000
-     * arasında değişir ve maliyet ~ n × periyot sayısıdır: hangi schedule? */
-    for (int k = 0; k < is->m; k++)
-        yildiz_ara(&is->y[k], is->a, &is->c[k]);
-}
+    int m = is->m;
 
+#if STRATEJI == 0
+    #pragma omp parallel for schedule(static)
+    for (int k = 0; k < m; k++)
+        yildiz_ara(&is->y[k], is->a, &is->c[k]);
+
+#elif STRATEJI == 1
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int k = 0; k < m; k++)
+        yildiz_ara(&is->y[k], is->a, &is->c[k]);
+
+#elif STRATEJI == 2
+    #pragma omp parallel for schedule(guided)
+    for (int k = 0; k < m; k++)
+        yildiz_ara(&is->y[k], is->a, &is->c[k]);
+
+#elif STRATEJI == 3
+    IsSira *sira = malloc((size_t)m * sizeof(IsSira));
+    if (!sira) { perror("malloc"); exit(1); }
+    for (int k = 0; k < m; k++) {
+        double T = (is->y[k].n > 1) ? (is->y[k].t[is->y[k].n - 1] - is->y[k].t[0]) : 1.0;
+        sira[k].idx = k;
+        sira[k].maliyet = (double)is->y[k].n * T;
+    }
+    qsort(sira, (size_t)m, sizeof(IsSira), is_sira_karsilastir);
+
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < m; i++) {
+        int k = sira[i].idx;
+        yildiz_ara(&is->y[k], is->a, &is->c[k]);
+    }
+    free(sira);
+
+#elif STRATEJI == 4
+    /* Z4: G1, G2 ve G3'ün üçünde de çalışan tek strateji için iskelet.
+     * LPT sırasıyla her yıldızı bir task olarak kuyruğa atar;
+     * 2. kişi iç döngüye taskloop eklediğinde G2 ve G3'te boşta kalan
+     * thread'ler uzun yıldızların periyotlarını paylaşır. */
+    IsSira *sira = malloc((size_t)m * sizeof(IsSira));
+    if (!sira) { perror("malloc"); exit(1); }
+    for (int k = 0; k < m; k++) {
+        double T = (is->y[k].n > 1) ? (is->y[k].t[is->y[k].n - 1] - is->y[k].t[0]) : 1.0;
+        sira[k].idx = k;
+        sira[k].maliyet = (double)is->y[k].n * T;
+    }
+    qsort(sira, (size_t)m, sizeof(IsSira), is_sira_karsilastir);
+
+    #pragma omp parallel
+    {
+        #pragma omp single
+        {
+            for (int i = 0; i < m; i++) {
+                int k = sira[i].idx;
+                #pragma omp task firstprivate(k)
+                yildiz_ara(&is->y[k], is->a, &is->c[k]);
+            }
+        }
+    }
+    free(sira);
+#endif
+}
 /* ------------------------------------------------------------------ çıktı ve karşılaştırma */
 static void csv_yaz(const char *yol, const Aday *c, int m)
 {
