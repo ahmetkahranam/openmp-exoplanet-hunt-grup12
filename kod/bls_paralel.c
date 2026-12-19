@@ -18,6 +18,7 @@
  *   ./bls_seri -i test.lcb -o adaylar.csv --ref adaylar_seri.csv   (referansla karşılaştır)
  */
 #include <math.h>
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +58,19 @@ typedef struct {
     double derinlik_tek_ppm, derinlik_cift_ppm, ikincil_ppm;
 } Aday;
 
+typedef struct { double deger; int indeks; } EnIyi;
+
+static EnIyi eniyi_sec(EnIyi a, EnIyi b)
+{
+    if (b.deger > a.deger ||
+        (b.deger == a.deger && b.indeks < a.indeks))
+        return b;
+    return a;
+}
+
+#pragma omp declare reduction(eniyi_max : EnIyi : omp_out = eniyi_sec(omp_out, omp_in)) initializer(omp_priv = (EnIyi){-DBL_MAX, 2147483647})
+
+
 /* ------------------------------------------------------------------ paket okuma */
 static Yildiz *paket_oku(const char *yol, int *m_out)
 {
@@ -64,18 +78,18 @@ static Yildiz *paket_oku(const char *yol, int *m_out)
     if (!fp) { perror(yol); exit(1); }
     char sihir[8]; uint32_t m, rez;
     if (fread(sihir, 1, 8, fp) != 8 || memcmp(sihir, "TESSLCB1", 8) != 0) {
-        fprintf(stderr, "%s: TESSLCB1 paketi değil\n", yol); exit(1);
+        fprintf(stderr, "%s: TESSLCB1 paketi değil\r\n", yol); exit(1);
     }
-    if (fread(&m, 4, 1, fp) != 1 || fread(&rez, 4, 1, fp) != 1) { fprintf(stderr, "başlık okunamadı\n"); exit(1); }
+    if (fread(&m, 4, 1, fp) != 1 || fread(&rez, 4, 1, fp) != 1) { fprintf(stderr, "başlık okunamadı\r\n"); exit(1); }
     Yildiz *y = calloc(m, sizeof *y);
     for (uint32_t k = 0; k < m; k++) {
         if (fread(&y[k].tic, 8, 1, fp) != 1 || fread(&y[k].sektor, 4, 1, fp) != 1 ||
-            fread(&y[k].n, 4, 1, fp) != 1) { fprintf(stderr, "yıldız %u başlığı okunamadı\n", k); exit(1); }
+            fread(&y[k].n, 4, 1, fp) != 1) { fprintf(stderr, "yıldız %u başlığı okunamadı\r\n", k); exit(1); }
         y[k].t = malloc((size_t)y[k].n * sizeof(double));
         y[k].f = malloc((size_t)y[k].n * sizeof(float));
         if (fread(y[k].t, sizeof(double), y[k].n, fp) != (size_t)y[k].n ||
             fread(y[k].f, sizeof(float), y[k].n, fp) != (size_t)y[k].n) {
-            fprintf(stderr, "yıldız %u verisi eksik\n", k); exit(1);
+            fprintf(stderr, "yıldız %u verisi eksik\r\n", k); exit(1);
         }
     }
     fclose(fp);
@@ -183,17 +197,24 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
     memset(S, 0, (size_t)(nb + kmax + 1) * sizeof(double));
     memset(C, 0, (size_t)(nb + kmax + 1) * sizeof(double));
 
-    /* Katlama: her nokta bir faz kutusuna eklenir.
-     * TODO(OpenMP) [simd]: faz/kutu indeksini ayrı bir döngüde #pragma omp simd ile hesaplayın;
-     * saçılımlı toplama (S[b] += ...) ayrı döngüde kalsın. */
+    /* Faz/kutu indekslerini SIMD ile hesapla. */
+    int kutu[m];
+    #pragma omp simd
     for (int i = 0; i < m; i++) {
         double u = (tt[i] - t_ref) * f;
         u -= floor(u);
         int b = (int)(u * nbf);
         if (b >= nb) b = nb - 1;
+        kutu[i] = b;
+    }
+
+    /* Saçılımlı toplama: bağımlılıklar nedeniyle seri kalır. */
+    for (int i = 0; i < m; i++) {
+        int b = kutu[i];
         S[b + 1] += x[i];
         C[b + 1] += 1.0;
     }
+
     /* Halka sarması için ilk kmax kutuyu sona kopyala, sonra önek toplamı al. */
     for (int b = 0; b < kmax; b++) { S[nb + 1 + b] = S[1 + b]; C[nb + 1 + b] = C[1 + b]; }
     for (int b = 1; b <= nb + kmax; b++) { S[b] += S[b - 1]; C[b] += C[b - 1]; }
@@ -292,15 +313,32 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     int nbmax = (int)ceil(1.0 / fmin / a->kutu_gun) + 1;
     double *sr = malloc((size_t)nf * sizeof(double));
 
-    /* TODO(OpenMP) [iç paralellik]: periyot döngüsünü paralelleştirin. Tampon her thread'e
-     * özel olmalı (paralel bölgenin içinde ayırın). sr[k] her k için bağımsızdır. */
-    Tampon tb = { malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
-                  malloc((size_t)(nbmax + kmax + 2) * sizeof(double)) };
-    for (int k = 0; k < nf; k++) {
-        double P = 1.0 / (fmin * exp(k * lnadim));
-        int j, d; double s, r;
-        sr[k] = sqrt(bls_periyot(tt, x, m, P, a, &tb, &j, &d, &s, &r));
+    /* Z2: Periyot döngüsü iç paralelliği. Her thread kendi tamponunu kullanır. */
+    #pragma omp parallel
+    {
+        Tampon tb_ic = {
+            malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
+            malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
+        };
+
+        #pragma omp for schedule(dynamic)
+        for (int k = 0; k < nf; k++) {
+            double P = 1.0 / (fmin * exp(k * lnadim));
+            int j, d;
+            double s, r;
+            sr[k] = sqrt(bls_periyot(tt, x, m, P, a, &tb_ic,
+                                      &j, &d, &s, &r));
+        }
+
+        free(tb_ic.S);
+        free(tb_ic.C);
     }
+
+    /* En iyi periyodun ayrıntılı hesabı için ayrı tampon. */
+    Tampon tb = {
+        malloc((size_t)(nbmax + kmax + 2) * sizeof(double)),
+        malloc((size_t)(nbmax + kmax + 2) * sizeof(double))
+    };
 
     /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
      * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
@@ -330,12 +368,20 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     /* En iyi periyot = argmax SR (eşitlikte küçük k kazanır) ve SDE için ortalama/std.
      * TODO(OpenMP) [reduction]: toplamlar reduction(+:...), argmax için kullanıcı tanımlı
      * reduction (declare reduction) ya da thread-yerel en iyi + birleştirme. */
-    int k_en = 0;
     double top = 0.0, top2 = 0.0;
+    EnIyi eniyi = {-DBL_MAX, 2147483647};
+
+    #pragma omp parallel for schedule(static) reduction(+:top,top2) reduction(eniyi_max:eniyi)
     for (int k = 0; k < nf; k++) {
-        top += srd[k]; top2 += srd[k] * srd[k];
-        if (srd[k] > srd[k_en]) k_en = k;
+        top += srd[k];
+        top2 += srd[k] * srd[k];
+
+        if (srd[k] > eniyi.deger ||
+            (srd[k] == eniyi.deger && k < eniyi.indeks))
+            eniyi = (EnIyi){srd[k], k};
     }
+
+    int k_en = eniyi.indeks;
     double ort = top / nf, std = sqrt(fmax(top2 / nf - ort * ort, 1e-30));
 
     double P = 1.0 / (fmin * exp(k_en * lnadim));
@@ -373,9 +419,9 @@ static void csv_yaz(const char *yol, const Aday *c, int m)
     FILE *fp = fopen(yol, "w");
     if (!fp) { perror(yol); exit(1); }
     fprintf(fp, "tic,sektor,n,n_kullanilan,n_periyot,periyot_g,t0_btjd,sure_saat,derinlik_ppm,snr,sde,sr,"
-                "n_gecis,derinlik_tek_ppm,derinlik_cift_ppm,ikincil_ppm\n");
+                "n_gecis,derinlik_tek_ppm,derinlik_cift_ppm,ikincil_ppm\r\n");
     for (int k = 0; k < m; k++)
-        fprintf(fp, "%lld,%d,%d,%d,%d,%.7f,%.5f,%.2f,%.1f,%.2f,%.4f,%.9g,%d,%.1f,%.1f,%.1f\n",
+        fprintf(fp, "%lld,%d,%d,%d,%d,%.7f,%.5f,%.2f,%.1f,%.2f,%.4f,%.9g,%d,%.1f,%.1f,%.1f\r\n",
                 (long long)c[k].tic, c[k].sektor, c[k].n, c[k].n_kullanilan, c[k].n_periyot,
                 c[k].periyot, c[k].t0, c[k].sure_saat, c[k].derinlik_ppm, c[k].snr, c[k].sde, c[k].sr,
                 c[k].n_gecis, c[k].derinlik_tek_ppm, c[k].derinlik_cift_ppm, c[k].ikincil_ppm);
@@ -400,14 +446,14 @@ static int ref_karsilastir(const char *yol, const Aday *c, int m)
                  (fabs(P - a->periyot) / P < 1e-6 || fabs(sr - a->sr) / sr < 1e-6) &&
                  fabs(sde - a->sde) < 1e-3;
         if (!ok) {
-            if (hata < 5) fprintf(stderr, "uyumsuz: TIC %lld ref P=%.6f SDE=%.3f, bu P=%.6f SDE=%.3f\n",
+            if (hata < 5) fprintf(stderr, "uyumsuz: TIC %lld ref P=%.6f SDE=%.3f, bu P=%.6f SDE=%.3f\r\n",
                                   tic, P, sde, a->periyot, a->sde);
             hata++;
         }
     }
     fclose(fp);
-    if (k != m) { fprintf(stderr, "referansta %d satır, bu koşuda %d yıldız\n", k, m); return 0; }
-    fprintf(stderr, "referansla karşılaştırma: %d/%d yıldız uyumlu\n", m - hata, m);
+    if (k != m) { fprintf(stderr, "referansta %d satır, bu koşuda %d yıldız\r\n", k, m); return 0; }
+    fprintf(stderr, "referansla karşılaştırma: %d/%d yıldız uyumlu\r\n", m - hata, m);
     return hata == 0;
 }
 
@@ -415,14 +461,14 @@ static int ref_karsilastir(const char *yol, const Aday *c, int m)
 static void kullanim(const char *p)
 {
     fprintf(stderr,
-        "Kullanım: %s -i paket.lcb -o adaylar.csv [seçenekler]\n"
-        "  --pmin G        en kısa periyot, gün (0.5)\n"
-        "  --pmax G        en uzun periyot, gün (13; en çok taban/2)\n"
-        "  --kutu DK       faz kutusu genişliği, dakika (15)\n"
-        "  --detrend G     kayan medyan penceresi, gün (0.75)\n"
-        "  --onbin DK      önceden binleme genişliği, dakika (0 = kapalı)\n"
-        "  --olc           bench.h ile ölç (1 ısınma + 5 tekrar), BENCH_CSV'ye kaydet\n"
-        "  --ref DOSYA     sonucu referans CSV ile karşılaştır (dogru sütunu)\n", p);
+        "Kullanım: %s -i paket.lcb -o adaylar.csv [seçenekler]\r\n"
+        "  --pmin G        en kısa periyot, gün (0.5)\r\n"
+        "  --pmax G        en uzun periyot, gün (13; en çok taban/2)\r\n"
+        "  --kutu DK       faz kutusu genişliği, dakika (15)\r\n"
+        "  --detrend G     kayan medyan penceresi, gün (0.75)\r\n"
+        "  --onbin DK      önceden binleme genişliği, dakika (0 = kapalı)\r\n"
+        "  --olc           bench.h ile ölç (1 ısınma + 5 tekrar), BENCH_CSV'ye kaydet\r\n"
+        "  --ref DOSYA     sonucu referans CSV ile karşılaştır (dogru sütunu)\r\n", p);
     exit(1);
 }
 
@@ -459,7 +505,7 @@ int main(int argc, char **argv)
     Yildiz *y = paket_oku(giris, &m);
     long long npt = 0;
     for (int k = 0; k < m; k++) npt += y[k].n;
-    fprintf(stderr, "%s: %d yıldız, %lld nokta, p = %d\n", giris, m, npt, omp_get_max_threads());
+    fprintf(stderr, "%s: %d yıldız, %lld nokta, p = %d\r\n", giris, m, npt, omp_get_max_threads());
 
     Aday *c = calloc(m, sizeof *c);
     Is is = { y, m, &a, c };
@@ -473,7 +519,7 @@ int main(int argc, char **argv)
     }
     csv_yaz(cikis, c, m);
     int dogru = ref ? ref_karsilastir(ref, c, m) : 1;
-    fprintf(stderr, "süre: %.3f s  (%.2f yıldız/s)\n", sure, m / sure);
+    fprintf(stderr, "süre: %.3f s  (%.2f yıldız/s)\r\n", sure, m / sure);
 
     if (olc) {
         const char *ad = strrchr(giris, '/');

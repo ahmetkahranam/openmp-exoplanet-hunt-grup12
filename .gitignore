@@ -11,3 +11,7 @@ __pycache__/
 toi.csv
 grup*_tic.txt
 katalog_*.csv
+
+# macOS dosyaları
+.DS_Store
+**/.DS_Store
