@@ -37,6 +37,7 @@
  * IC_CHUNK     strateji 5: periyot döngüsünün dynamic chunk boyu
  * IC_BLOK      strateji 4: bir tamponla işlenen periyot bloğu
  * IC_GOREV     strateji 4: yıldız başına taskloop görevi = IC_GOREV × thread sayısı
+ * PAR_DETREND  1: strateji 4 ve 5'te detrend de paralel (İ4)
  */
 #ifndef STRATEJI
 #define STRATEJI 4
@@ -50,6 +51,11 @@
 #ifndef IC_GOREV
 #define IC_GOREV 4
 #endif
+#ifndef PAR_DETREND
+#define PAR_DETREND 0
+#endif
+#define PARALEL_DETREND (PAR_DETREND && (STRATEJI == 4 || STRATEJI == 5))
+#define DT_BLOK 512             /* İ4: bir görevin işlediği nokta sayısı */
 
 /* ------------------------------------------------------------------ veri yapıları */
 typedef struct {
@@ -138,14 +144,68 @@ static double secim_d(double *a, int n, int k)   /* secim()'in double sürümü 
     return a[k];
 }
 
+#if PARALEL_DETREND
+/* İ4: t[] artan sırada. Seri koddaki iki işaretçinin (lo, hi) bir bloğun ilk noktasındaki
+ * değeri ikili aramayla bulunur; blok içinde seri koddaki gibi ilerler. */
+static int alt_sinir(const double *t, int n, double v)      /* t[j] >= v olan ilk j */
+{
+    int lo = 0, hi = n;
+    while (lo < hi) { int o = lo + (hi - lo) / 2; if (t[o] < v) lo = o + 1; else hi = o; }
+    return lo;
+}
+
+static int ust_sinir(const double *t, int n, double v)      /* t[j] > v olan ilk j */
+{
+    int lo = 0, hi = n;
+    while (lo < hi) { int o = lo + (hi - lo) / 2; if (t[o] <= v) lo = o + 1; else hi = o; }
+    return lo;
+}
+
+/* [i0, i1) noktalarının kayan medyanla normalize değerini v[]'ye yazar; işlemler seri döngüyle aynı. */
+static void detrend_blok(const Yildiz *y, double W, float *v, int i0, int i1)
+{
+    const int n = y->n;
+    int lo = alt_sinir(y->t, n, y->t[i0] - 0.5 * W);
+    int hi = ust_sinir(y->t, n, y->t[i0] + 0.5 * W);
+    int son = ust_sinir(y->t, n, y->t[i1 - 1] + 0.5 * W);   /* bloğun en geniş pencere sınırı */
+    float *tampon = malloc((size_t)(son - lo) * sizeof(float));
+    for (int i = i0; i < i1; i++) {
+        while (y->t[lo] < y->t[i] - 0.5 * W) lo++;
+        while (hi < n && y->t[hi] <= y->t[i] + 0.5 * W) hi++;
+        int w = hi - lo;
+        memcpy(tampon, y->f + lo, (size_t)w * sizeof(float));
+        float med = secim(tampon, w, w / 2);
+        v[i] = y->f[i] / med - 1.0f;
+    }
+    free(tampon);
+}
+#endif
+
 /* Kayan medyanla normalize eder, parlamaları atar, ortalamayı sıfırlar.
  * Çıktı: tt[], x[] (en çok n eleman), dönüş: kalan nokta sayısı. */
 static int detrend(const Yildiz *y, double W, double *tt, float *x)
 {
-    int n = y->n, lo = 0, hi = 0, m = 0;
+    int n = y->n, m = 0;
     float *tampon = malloc((size_t)n * sizeof(float));
-    /* TODO(OpenMP) [İ4]: her noktanın medyanı bağımsızdır. Sıkıştırma (m++) ve iki işaretçi
-     * (lo, hi) döngüyü sıralı yapar: önce x[i]'yi paralel hesaplayıp sonra sıkıştırın. */
+#if PARALEL_DETREND
+    /* İ4: önce her noktanın değeri bloklar hâlinde paralel hesaplanır, sonra sıkıştırma (m++)
+     * sırayla yapılır. Sıkıştırma ve aşağıdaki MAD adımı O(n); medyanlar O(n × pencere). */
+    float *v = malloc((size_t)n * sizeof(float));
+    const unsigned nblok = (unsigned)((n + DT_BLOK - 1) / DT_BLOK);   /* unsigned: Clang taskloop uyarısı */
+#if STRATEJI == 5
+    #pragma omp parallel for schedule(dynamic, 1)
+#else
+    #pragma omp taskloop num_tasks(IC_GOREV * omp_get_num_threads())
+#endif
+    for (unsigned b = 0; b < nblok; b++) {
+        const int i0 = (int)b * DT_BLOK;
+        detrend_blok(y, W, v, i0, i0 + DT_BLOK < n ? i0 + DT_BLOK : n);
+    }
+    for (int i = 0; i < n; i++)
+        if (isfinite(v[i])) { tt[m] = y->t[i]; x[m] = v[i]; m++; }
+    free(v);
+#else
+    int lo = 0, hi = 0;
     for (int i = 0; i < n; i++) {
         while (y->t[lo] < y->t[i] - 0.5 * W) lo++;
         while (hi < n && y->t[hi] <= y->t[i] + 0.5 * W) hi++;
@@ -155,6 +215,7 @@ static int detrend(const Yildiz *y, double W, double *tt, float *x)
         float v = y->f[i] / med - 1.0f;
         if (isfinite(v)) { tt[m] = y->t[i]; x[m] = v; m++; }
     }
+#endif
     /* Yukarı yönlü aykırı değerler (parlama): 4 × 1,4826 × MAD üstü atılır. */
     for (int i = 0; i < m; i++) tampon[i] = fabsf(x[i]);
     float sig = 1.4826f * secim(tampon, m, m / 2);
