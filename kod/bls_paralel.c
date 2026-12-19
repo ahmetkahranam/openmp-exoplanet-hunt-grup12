@@ -35,12 +35,20 @@
  * üstünde; 5: yalnız iç döngü (Z2). Aşağıdaki kod hepsini_isle'den önce geldiği için STRATEJI'nin
  * varsayılanı burada da tanımlanır.
  * IC_CHUNK     strateji 5: periyot döngüsünün dynamic chunk boyu
+ * IC_BLOK      strateji 4: bir tamponla işlenen periyot bloğu
+ * IC_GOREV     strateji 4: yıldız başına taskloop görevi = IC_GOREV × thread sayısı
  */
 #ifndef STRATEJI
 #define STRATEJI 4
 #endif
 #ifndef IC_CHUNK
 #define IC_CHUNK 16
+#endif
+#ifndef IC_BLOK
+#define IC_BLOK 64
+#endif
+#ifndef IC_GOREV
+#define IC_GOREV 4
 #endif
 
 /* ------------------------------------------------------------------ veri yapıları */
@@ -373,11 +381,28 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     }
     k_en = en.k;
 #else
-    /* Strateji 0-4: yıldızın içi sıralı (yıldızlar dış döngüde paralel). */
+#if STRATEJI == 4
+    /* Z4: periyot blokları taskloop ile boştaki thread'lere dağılır; her blok kendi tamponunu
+     * ayırır. Görev sayısı sınırlı: libgomp 64 × thread'i aşan taskloop'u sırayla çalıştırır. */
+    const unsigned nblok = (unsigned)((nf + IC_BLOK - 1) / IC_BLOK);  /* unsigned: Clang taskloop uyarısı */
+    #pragma omp taskloop num_tasks(IC_GOREV * omp_get_num_threads())
+    for (unsigned b = 0; b < nblok; b++) {
+        Tampon t = tampon_ayir(nkutu);
+        const int k0 = (int)b * IC_BLOK;
+        const int son = k0 + IC_BLOK < nf ? k0 + IC_BLOK : nf;
+        for (int k = k0; k < son; k++) {
+            double P = 1.0 / (fmin * exp(k * lnadim));
+            sr[k] = sqrt(periyot_gucu(tt, x, m, P, a, &t));
+        }
+        tampon_birak(&t);
+    }
+#else
+    /* Strateji 0-3: yıldızlar zaten paralel, yıldızın içi sıralı. */
     for (int k = 0; k < nf; k++) {
         double P = 1.0 / (fmin * exp(k * lnadim));
         sr[k] = sqrt(periyot_gucu(tt, x, m, P, a, &tb));
     }
+#endif
     /* Spektrum düzeltme ve argmax O(nf): periyot taramasının yanında ihmal edilebilir, sıralı. */
     {
         double *tp = malloc((2 * SPEKTRUM_YARIM + 1) * sizeof(double));
