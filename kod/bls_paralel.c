@@ -204,12 +204,36 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
     for (int d = 0; d < a->nsure; d++) {
         int k = a->kutu_sure[d];
         if (k > a->qmax * nb) break;
-        /* TODO(OpenMP) [simd]: bu iç döngü dallanmasız yazılırsa vektörleşir (max indirgemesi). */
+        double en_d = 0.0;
+
+        #pragma omp simd reduction(max:en_d)
         for (int j = 0; j < nb; j++) {
             double s = S[j + k] - S[j], r = C[j + k] - C[j];
+
             if (s < 0.0 && r >= 3.0 && r < N) {
-                double q = r * (N - r);              /* bölme yalnız iyileşmede */
-                if (s * s > en * q) { en = s * s / q; *j_en = j; *d_en = d; *s_en = s; *r_en = r; }
+                double q = r * (N - r);
+                double puan = s * s / q;
+                if (puan > en_d) en_d = puan;
+            }
+        }
+
+        if (en_d > en) {
+            for (int j = 0; j < nb; j++) {
+                double s = S[j + k] - S[j], r = C[j + k] - C[j];
+
+                if (s < 0.0 && r >= 3.0 && r < N) {
+                    double q = r * (N - r);
+                    double puan = s * s / q;
+
+                    if (puan == en_d) {
+                        en = en_d;
+                        *j_en = j;
+                        *d_en = d;
+                        *s_en = s;
+                        *r_en = r;
+                        break;
+                    }
+                }
             }
         }
     }
