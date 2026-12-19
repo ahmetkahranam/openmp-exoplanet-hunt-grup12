@@ -38,6 +38,7 @@
  * IC_BLOK      strateji 4: bir tamponla işlenen periyot bloğu
  * IC_GOREV     strateji 4: yıldız başına taskloop görevi = IC_GOREV × thread sayısı
  * PAR_DETREND  1: strateji 4 ve 5'te detrend de paralel (İ4)
+ * SIMD         1: katlama ve kutu taraması vektörleşecek biçimde (İ1)
  */
 #ifndef STRATEJI
 #define STRATEJI 4
@@ -56,6 +57,9 @@
 #endif
 #define PARALEL_DETREND (PAR_DETREND && (STRATEJI == 4 || STRATEJI == 5))
 #define DT_BLOK 512             /* İ4: bir görevin işlediği nokta sayısı */
+#ifndef SIMD
+#define SIMD 0
+#endif
 
 /* ------------------------------------------------------------------ veri yapıları */
 typedef struct {
@@ -243,17 +247,18 @@ static int onbin(double *tt, float *x, int m, double b)
 }
 
 /* ------------------------------------------------------------------ BLS çekirdeği */
-typedef struct { double *S, *C; } Tampon;    /* katlanmış kutular + önek toplamları */
+typedef struct { double *S, *C; int *B; } Tampon;  /* katlanmış kutular + önek toplamları; B: İ1 kutu indeksleri */
 
-/* Katlama tamponu ayırır: S ve C nkutu elemanlı. */
-static Tampon tampon_ayir(int nkutu)
+/* Katlama tamponu ayırır: S ve C nkutu, B (yalnız SIMD sürümünde) m elemanlı. */
+static Tampon tampon_ayir(int nkutu, int m)
 {
-    Tampon t = { malloc((size_t)nkutu * sizeof(double)), malloc((size_t)nkutu * sizeof(double)) };
-    if (!t.S || !t.C) { perror("malloc"); exit(1); }
+    Tampon t = { malloc((size_t)nkutu * sizeof(double)), malloc((size_t)nkutu * sizeof(double)),
+                 SIMD ? malloc((size_t)m * sizeof(int)) : NULL };
+    if (!t.S || !t.C || (SIMD && !t.B)) { perror("malloc"); exit(1); }
     return t;
 }
 
-static void tampon_birak(Tampon *t) { free(t->S); free(t->C); }
+static void tampon_birak(Tampon *t) { free(t->S); free(t->C); free(t->B); }
 
 /* Frekans ızgarası: f_k = fmin * (1 + eps)^k, eps = kutu / (2 T). Faz kayması tüm taban
  * boyunca yarım kutuyu geçmez. Her f_k doğrudan k'dan hesaplanır (bağımlılık yok). */
@@ -309,11 +314,69 @@ static double bls_periyot(const double *tt, const float *x, int m, double P, con
     return en;
 }
 
+#if SIMD
+/* İ1: bls_periyot'taki katlamanın iki döngüye ayrılmış hâli: kutu indeksi (vektörleşir) ve
+ * saçılımlı toplama (iki nokta aynı kutuya düşebildiği için vektörleşmez). Dönüş: kutu sayısı nb. */
+static int katla(const double *tt, const float *x, int m, double P, const Ayar *a, Tampon *tb)
+{
+    const double f = 1.0 / P, nbf = P / a->kutu_gun, t_ref = tt[0];
+    const int nb = (int)ceil(nbf);
+    const int kmax = a->kutu_sure[a->nsure - 1];
+    double *S = tb->S, *C = tb->C;
+    int *B = tb->B;
+    memset(S, 0, (size_t)(nb + kmax + 1) * sizeof(double));
+    memset(C, 0, (size_t)(nb + kmax + 1) * sizeof(double));
+
+    #pragma omp simd
+    for (int i = 0; i < m; i++) {
+        double u = (tt[i] - t_ref) * f;
+        u -= floor(u);
+        int b = (int)(u * nbf);
+        B[i] = b < nb ? b : nb - 1;
+    }
+    for (int i = 0; i < m; i++) {
+        S[B[i] + 1] += x[i];
+        C[B[i] + 1] += 1.0;
+    }
+    /* Halka sarması için ilk kmax kutuyu sona kopyala, sonra önek toplamı al. */
+    for (int b = 0; b < kmax; b++) { S[nb + 1 + b] = S[1 + b]; C[nb + 1 + b] = C[1 + b]; }
+    for (int b = 1; b <= nb + kmax; b++) { S[b] += S[b - 1]; C[b] += C[b - 1]; }
+    return nb;
+}
+
+/* İ1: bls_periyot'un yalnız gücü döndüren, dallanmasız (vektörleşen) sürümü. Konum (j, d)
+ * yalnız en iyi periyotta gerekir ve orada bls_periyot ile bulunur. */
+static double bls_guc(const double *tt, const float *x, int m, double P, const Ayar *a, Tampon *tb)
+{
+    const int nb = katla(tt, x, m, P, a, tb);
+    const double *S = tb->S, *C = tb->C;
+    const double N = (double)m;
+    double en = 0.0;
+    for (int d = 0; d < a->nsure; d++) {
+        const int k = a->kutu_sure[d];
+        if (k > a->qmax * nb) break;
+        #pragma omp simd reduction(max:en)
+        for (int j = 0; j < nb; j++) {
+            double s = S[j + k] - S[j], r = C[j + k] - C[j];
+            int gecerli = (s < 0.0) & (r >= 3.0) & (r < N);
+            double q = gecerli ? r * (N - r) : 1.0;
+            double g = gecerli ? s * s / q : 0.0;
+            en = fmax(en, g);                    /* fmax: Clang max indirgemesini böyle tanır */
+        }
+    }
+    return en;
+}
+#endif
+
 /* Spektrumun tek değeri SR(P)^2: periyot taramasında konum bilgisi gerekmez. */
 static double periyot_gucu(const double *tt, const float *x, int m, double P, const Ayar *a, Tampon *tb)
 {
+#if SIMD
+    return bls_guc(tt, x, m, P, a, tb);
+#else
     int j, d; double s, r;
     return bls_periyot(tt, x, m, P, a, tb, &j, &d, &s, &r);
+#endif
 }
 
 /* Bulunan en iyi (P, t0, süre) için aday özelliklerini hesaplar. */
@@ -400,7 +463,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     int nbmax = (int)ceil(1.0 / fmin / a->kutu_gun) + 1;
     double *sr = malloc((size_t)nf * sizeof(double));
     const int nkutu = nbmax + kmax + 2;
-    Tampon tb = tampon_ayir(nkutu);      /* sıralı tarama ve en iyi periyodun son hesabı için */
+    Tampon tb = tampon_ayir(nkutu, m);      /* sıralı tarama ve en iyi periyodun son hesabı için */
 
     /* Spektrum düzeltme: SR(P) uzun periyotlara doğru yükselir (daha çok faz denemesi, daha az
      * geçiş). Her SPEKTRUM_ADIM frekansta bir, ±SPEKTRUM_YARIM komşunun medyanı alınır; aradaki
@@ -416,7 +479,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     EnIyi en = { -INFINITY, INT_MAX };
     #pragma omp parallel
     {
-        Tampon t = tampon_ayir(nkutu);
+        Tampon t = tampon_ayir(nkutu, m);
         double *tp = malloc((2 * SPEKTRUM_YARIM + 1) * sizeof(double));
 
         /* Periyot maliyeti ~ m + 6 nb ve nb küçük k'da büyük: iterasyonlar eşit değil, dynamic. */
@@ -448,7 +511,7 @@ static void yildiz_ara(const Yildiz *y, const Ayar *a, Aday *c)
     const unsigned nblok = (unsigned)((nf + IC_BLOK - 1) / IC_BLOK);  /* unsigned: Clang taskloop uyarısı */
     #pragma omp taskloop num_tasks(IC_GOREV * omp_get_num_threads())
     for (unsigned b = 0; b < nblok; b++) {
-        Tampon t = tampon_ayir(nkutu);
+        Tampon t = tampon_ayir(nkutu, m);
         const int k0 = (int)b * IC_BLOK;
         const int son = k0 + IC_BLOK < nf ? k0 + IC_BLOK : nf;
         for (int k = k0; k < son; k++) {
