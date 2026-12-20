@@ -1,0 +1,7 @@
+problem,yontem,girdi,p,derleyici,places,bind,sure_s,metrik_adi,metrik,dogru,makine,zaman
+kolektif_otegezegen,paralel,G1-ffi.lcb,8,gcc-16.2,-,-,1.621162,yildiz/s,39.4779,1,Mehmet-MacBook-Air-2.local,2026-12-19T13:21:41
+kolektif_otegezegen,paralel,G2-karisik.lcb,8,gcc-16.2,-,-,11.595491,yildiz/s,0.689923,1,Mehmet-MacBook-Air-2.local,2026-12-19T13:23:06
+kolektif_otegezegen,paralel,G3-uzun.lcb,8,gcc-16.2,-,-,11.158029,yildiz/s,0.0896216,1,Mehmet-MacBook-Air-2.local,2026-12-19T13:24:31
+kolektif_otegezegen,paralel,G3-uzun.lcb,8,gcc-16.2,-,-,2.046129,yildiz/s,0.488728,1,Mehmet-MacBook-Air-2.local,2026-12-19T13:25:00
+kolektif_otegezegen,paralel,D-dogrulama.lcb,8,gcc-16.2,-,-,57.489949,yildiz/s,4.17464,1,Mehmet-MacBook-Air-2.local,2026-12-19T13:31:10
+kolektif_otegezegen,paralel,grup12.lcb,8,gcc-16.2,-,-,141.593603,yildiz/s,5.07085,1,Mehmet-MacBook-Air-2.local,2026-12-19T13:45:55
