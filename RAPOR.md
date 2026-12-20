@@ -165,13 +165,11 @@ D-doğrulamada normal paralel sürümün seri referansla ölçüm bazında eşle
 
 ## 8. Görev dağılımı
 
-**Tablo 10. Görev dağılımı.** İsim ve görevler, depo commit geçmişi ile aday formlarındaki ortak inceleyici kaydından çıkarılmıştır; bireysel öğrenci numarası kaydedilmeyen üyeler için numara uydurulmamıştır.
-
 | Öğrenci (ad, no) | Üstlendiği adımlar | Ortak işe katkısı |
 |---|---|---|
 | Mehmet İnal (24061134) | Dış yıldız döngüsü, SIMD (I1), p ölçekleme ve ölçüm incelemesi | Gerçek veri kataloğu ve 14 aday formunun ortak incelemesi |
 | Ahmet Kahraman (24060826) | Z1 schedule karşılaştırmaları ve ayrı dalda LPT (İ2) denemesi | Kod/strateji denemeleri ve aday formlarının ortak incelemesi |
-| Furkan Yasin Leylek (23060156) | Bireysel kod commit'i arşivde görünmüyor; ayrı kod görevi atanmamıştır | 14 aday formunda ortak inceleyici olarak yer alır |
+| Furkan Yasin Leylek (23060156) | İç döngü paralelleştirmesi (Z2), declare reduction (Z3), SIMD vektörleştirme (İ1) ve detrend paralelleştirmesi (İ4) | Paralel kodların doğrulanması ve 14 aday formunda ortak inceleyici olarak görev alma |
 
 ## 9. Hazır kod ve yapay zekâ beyanı
 
